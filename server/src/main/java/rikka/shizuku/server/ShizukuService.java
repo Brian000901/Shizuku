@@ -35,9 +35,15 @@ import android.util.Log;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 
 import kotlin.collections.ArraysKt;
 import moe.shizuku.api.BinderContainer;
@@ -418,6 +424,94 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
         getUserServiceManager().removeUserServicesForPackage(packageName);
     }
 
+    /**
+     * Some Android 17 builds return an empty bulk PackageInfo list when
+     * GET_META_DATA and GET_PERMISSIONS are requested together. Fall back to
+     * smaller queries, without changing the actual permission/config checks.
+     */
+    private List<PackageInfo> getPackagesForManagement(int userId) {
+        final int flags = PackageManager.GET_META_DATA | PackageManager.GET_PERMISSIONS;
+        List<PackageInfo> packages = PackageManagerApis.getInstalledPackagesNoThrow(flags, userId);
+        if (!packages.isEmpty()) {
+            return packages;
+        }
+
+        packages = PackageManagerApis.getInstalledPackagesNoThrow(PackageManager.GET_PERMISSIONS, userId);
+        if (!packages.isEmpty()) {
+            LOGGER.i("getApplications: user=%d permissions-only fallback=%d", userId, packages.size());
+            return packages;
+        }
+
+        Set<String> names = new LinkedHashSet<>();
+        for (PackageInfo pi : PackageManagerApis.getInstalledPackagesNoThrow(0, userId)) {
+            if (pi != null && pi.packageName != null) {
+                names.add(pi.packageName);
+            }
+        }
+
+        // The platform's own pm command can enumerate packages even when the
+        // hidden compatibility API fails. Only use it on Android 17+ and only
+        // after the normal APIs returned no packages.
+        if (names.isEmpty() && android.os.Build.VERSION.SDK_INT >= 37) {
+            names.addAll(listPackagesWithPm(userId));
+        }
+
+        List<PackageInfo> result = new ArrayList<>();
+        for (String name : names) {
+            PackageInfo pi = PackageManagerApis.getPackageInfoNoThrow(
+                    name, PackageManager.GET_PERMISSIONS, userId);
+            if (pi != null) {
+                result.add(pi);
+            }
+        }
+        LOGGER.i("getApplications: user=%d individual fallback names=%d resolved=%d",
+                userId, names.size(), result.size());
+        return result;
+    }
+
+    private static Set<String> listPackagesWithPm(int userId) {
+        Process process = null;
+        FutureTask<Set<String>> reader = null;
+        try {
+            // No shell interpolation; run as the server's existing UID.
+            process = new ProcessBuilder("/system/bin/pm", "list", "packages",
+                    "--user", Integer.toString(userId)).redirectErrorStream(true).start();
+            final Process child = process;
+            reader = new FutureTask<>(() -> {
+                Set<String> names = new LinkedHashSet<>();
+                try (BufferedReader input = new BufferedReader(new InputStreamReader(child.getInputStream()))) {
+                    String line;
+                    while ((line = input.readLine()) != null) {
+                        if (line.startsWith("package:")) {
+                            String name = line.substring("package:".length()).trim();
+                            if (!name.isEmpty()) names.add(name);
+                        }
+                    }
+                }
+                return names;
+            });
+            Thread thread = new Thread(reader, "shizuku-list-packages");
+            thread.setDaemon(true);
+            thread.start();
+            if (!process.waitFor(10, TimeUnit.SECONDS) || process.exitValue() != 0) {
+                LOGGER.w("getApplications: pm list packages failed or timed out for user " + userId);
+                return new LinkedHashSet<>();
+            }
+            Set<String> names = reader.get(2, TimeUnit.SECONDS);
+            LOGGER.i("getApplications: user=%d pm fallback names=%d", userId, names.size());
+            return names;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            LOGGER.w(e, "getApplications: pm fallback interrupted");
+        } catch (Exception e) {
+            LOGGER.w(e, "getApplications: pm fallback failed");
+        } finally {
+            if (reader != null) reader.cancel(true);
+            if (process != null) process.destroy();
+        }
+        return new LinkedHashSet<>();
+    }
+
     private ParcelableListSlice<PackageInfo> getApplications(int userId) {
         List<PackageInfo> list = new ArrayList<>();
         List<Integer> users = new ArrayList<>();
@@ -429,13 +523,21 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
 
         int scanned = 0, declared = 0, v3 = 0, configured = 0;
         for (int user : users) {
-            for (PackageInfo pi : PackageManagerApis.getInstalledPackagesNoThrow(PackageManager.GET_META_DATA | PackageManager.GET_PERMISSIONS, user)) {
+            for (PackageInfo pi : getPackagesForManagement(user)) {
                 scanned++;
                 if (pi == null || Objects.equals(MANAGER_APPLICATION_ID, pi.packageName)) continue;
                 if (pi.applicationInfo == null) continue;
 
                 boolean declaresApi = pi.requestedPermissions != null
                         && ArraysKt.contains(pi.requestedPermissions, PERMISSION);
+                // A permissions-only bulk query does not populate ApplicationInfo.metaData.
+                if (declaresApi && pi.applicationInfo.metaData == null) {
+                    PackageInfo metadata = PackageManagerApis.getPackageInfoNoThrow(
+                            pi.packageName, PackageManager.GET_META_DATA, user);
+                    if (metadata != null && metadata.applicationInfo != null) {
+                        pi.applicationInfo.metaData = metadata.applicationInfo.metaData;
+                    }
+                }
                 boolean supportsV3 = pi.applicationInfo.metaData != null
                         && pi.applicationInfo.metaData.getBoolean("moe.shizuku.client.V3_SUPPORT", false);
                 if (declaresApi) declared++;
@@ -452,10 +554,7 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
                 if (flags != 0) {
                     configured++;
                     list.add(pi);
-                } else if (pi.applicationInfo.metaData != null
-                        && pi.applicationInfo.metaData.getBoolean("moe.shizuku.client.V3_SUPPORT", false)
-                        && pi.requestedPermissions != null
-                        && ArraysKt.contains(pi.requestedPermissions, PERMISSION)) {
+                } else if (declaresApi && supportsV3) {
                     list.add(pi);
                 }
             }
@@ -471,8 +570,15 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
         //LOGGER.d("transact: code=%d, calling uid=%d", code, Binder.getCallingUid());
         if (code == ServerConstants.BINDER_TRANSACTION_getApplications) {
             data.enforceInterface(ShizukuApiConstants.BINDER_DESCRIPTOR);
+            enforceManagerPermission("getApplications");
             int userId = data.readInt();
-            ParcelableListSlice<PackageInfo> result = getApplications(userId);
+            ParcelableListSlice<PackageInfo> result;
+            final long identity = Binder.clearCallingIdentity();
+            try {
+                result = getApplications(userId);
+            } finally {
+                Binder.restoreCallingIdentity(identity);
+            }
             reply.writeNoException();
             result.writeToParcel(reply, android.os.Parcelable.PARCELABLE_WRITE_RETURN_VALUE);
             return true;
