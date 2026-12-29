@@ -1,0 +1,75 @@
+--- a/server-shared/src/main/java/rikka/shizuku/server/UserService.java
++++ b/server-shared/src/main/java/rikka/shizuku/server/UserService.java
+@@ -29,6 +29,63 @@
+         UserService.TAG = tag;
+     }
+ 
++    /**
++     * HyperOS on Android 17 can dereference Application.getProcessName() inside
++     * LoadedApk.makeApplicationInner(), even for a standalone app_process
++     * without a normal ActivityThread binding. Supply only the real process
++     * name for the duration of that call, then restore the original state.
++     */
++    private static Application makeApplication(ActivityThread thread, Object loadedApk,
++                                               Method method) throws Exception {
++        if (Build.VERSION.SDK_INT < 37
++                || !("xiaomi".equalsIgnoreCase(Build.MANUFACTURER)
++                || "redmi".equalsIgnoreCase(Build.MANUFACTURER)
++                || "poco".equalsIgnoreCase(Build.MANUFACTURER))
++                || Application.getProcessName() != null) {
++            return (Application) method.invoke(loadedApk, true, null);
++        }
++
++        // Read argv[0], which app_process sets through --nice-name. Do not
++        // substitute the target package name: this is a separate process.
++        String processName;
++        try (java.io.FileInputStream input = new java.io.FileInputStream("/proc/self/cmdline");
++             java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream()) {
++            for (int ch; output.size() < 4096 && (ch = input.read()) > 0; ) {
++                output.write(ch);
++            }
++            processName = new String(output.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
++        }
++        if (processName.isEmpty()) {
++            throw new IllegalStateException("Cannot determine UserService process name");
++        }
++
++        Field boundField = ActivityThread.class.getDeclaredField("mBoundApplication");
++        boundField.setAccessible(true);
++        Object original = boundField.get(thread);
++        Object binding = original;
++        if (binding == null) {
++            Constructor<?> constructor = boundField.getType().getDeclaredConstructor();
++            constructor.setAccessible(true);
++            binding = constructor.newInstance();
++        }
++        Field nameField = boundField.getType().getDeclaredField("processName");
++        nameField.setAccessible(true);
++        Object previousName = nameField.get(binding);
++        try {
++            nameField.set(binding, processName);
++            if (original == null) {
++                boundField.set(thread, binding);
++            }
++            Log.i(TAG, "Applying HyperOS Android 17 UserService process-name workaround");
++            return (Application) method.invoke(loadedApk, true, null);
++        } finally {
++            if (original == null) {
++                boundField.set(thread, null);
++            }
++            nameField.set(binding, previousName);
++        }
++    }
++
+     @Nullable
+     public static Pair<IBinder, String> create(String[] args) {
+         String name = null;
+@@ -73,7 +130,7 @@
+             mPackageInfo.setAccessible(true);
+             Object loadedApk = mPackageInfo.get(context);
+             Method makeApplication = loadedApk.getClass().getDeclaredMethod("makeApplication", boolean.class, Instrumentation.class);
+-            Application application = (Application) makeApplication.invoke(loadedApk, true, null);
++            Application application = makeApplication(activityThread, loadedApk, makeApplication);
+             Field mInitialApplication = activityThread.getClass().getDeclaredField("mInitialApplication");
+             mInitialApplication.setAccessible(true);
+             mInitialApplication.set(activityThread, application);
