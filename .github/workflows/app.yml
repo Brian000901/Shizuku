@@ -41,8 +41,8 @@ jobs:
           echo 'android.sdk.channel=3' >> gradle.properties
           ./gradlew :manager:assembleRelease --stacktrace
       - name: Upload test APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: shizuku-hyperos-android17-test
+          archive: false
           path: manager/build/outputs/apk/release/*.apk
           if-no-files-found: error

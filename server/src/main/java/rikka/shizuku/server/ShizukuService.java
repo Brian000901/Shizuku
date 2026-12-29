@@ -427,11 +427,19 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
             users.add(userId);
         }
 
+        int scanned = 0, declared = 0, v3 = 0, configured = 0;
         for (int user : users) {
             for (PackageInfo pi : PackageManagerApis.getInstalledPackagesNoThrow(PackageManager.GET_META_DATA | PackageManager.GET_PERMISSIONS, user)) {
-                if (Objects.equals(MANAGER_APPLICATION_ID, pi.packageName)) continue;
+                scanned++;
+                if (pi == null || Objects.equals(MANAGER_APPLICATION_ID, pi.packageName)) continue;
                 if (pi.applicationInfo == null) continue;
 
+                boolean declaresApi = pi.requestedPermissions != null
+                        && ArraysKt.contains(pi.requestedPermissions, PERMISSION);
+                boolean supportsV3 = pi.applicationInfo.metaData != null
+                        && pi.applicationInfo.metaData.getBoolean("moe.shizuku.client.V3_SUPPORT", false);
+                if (declaresApi) declared++;
+                if (declaresApi && supportsV3) v3++;
                 int uid = pi.applicationInfo.uid;
                 int flags = 0;
                 ShizukuConfig.PackageEntry entry = configManager.find(uid);
@@ -442,6 +450,7 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
                 }
 
                 if (flags != 0) {
+                    configured++;
                     list.add(pi);
                 } else if (pi.applicationInfo.metaData != null
                         && pi.applicationInfo.metaData.getBoolean("moe.shizuku.client.V3_SUPPORT", false)
@@ -452,6 +461,8 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
             }
 
         }
+        LOGGER.i("getApplications: users=%s scanned=%d declared=%d v3=%d configured=%d result=%d",
+                users, scanned, declared, v3, configured, list.size());
         return new ParcelableListSlice<>(list);
     }
 
