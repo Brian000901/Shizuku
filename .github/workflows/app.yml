@@ -29,6 +29,12 @@ jobs:
           java-version: '21'
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+      - name: Generate disposable test signing key
+        shell: bash
+        run: |
+          key="$RUNNER_TEMP/shizuku-test.p12"
+          keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$key" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=Shizuku Test, O=Development, C=US"
+          printf 'KEYSTORE_FILE=%s\nKEYSTORE_PASSWORD=android\nKEYSTORE_ALIAS=androiddebugkey\nKEYSTORE_ALIAS_PASSWORD=android\n' "$key" > signing.properties
       - name: Build test APK (debug signing)
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
