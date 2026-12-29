@@ -29,20 +29,53 @@ jobs:
           java-version: '21'
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
-      - name: Generate disposable test signing key
+      - name: Restore persistent signing key
         shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          key="$RUNNER_TEMP/shizuku-test.p12"
-          keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$key" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=Shizuku Test, O=Development, C=US"
-          printf 'KEYSTORE_FILE=%s\nKEYSTORE_PASSWORD=android\nKEYSTORE_ALIAS=androiddebugkey\nKEYSTORE_ALIAS_PASSWORD=android\n' "$key" > signing.properties
-      - name: Build test APK (debug signing)
+          set -euo pipefail
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Missing required repository secret: $name"
+              exit 1
+            fi
+          done
+          umask 077
+          export KEYSTORE_FILE="$RUNNER_TEMP/shizuku-release.p12"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+          keytool -list -keystore "$KEYSTORE_FILE" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" > /dev/null
+          python3 - <<'PY'
+          import os
+          def escape(value):
+              units = value.encode('utf-16-be')
+              return ''.join('\\u%04x' % int.from_bytes(units[i:i+2], 'big')
+                             for i in range(0, len(units), 2))
+          mapping = {
+              'KEYSTORE_FILE': 'KEYSTORE_FILE',
+              'KEYSTORE_PASSWORD': 'KEYSTORE_PASSWORD',
+              'KEYSTORE_ALIAS': 'KEY_ALIAS',
+              'KEYSTORE_ALIAS_PASSWORD': 'KEY_PASSWORD',
+          }
+          with open('signing.properties', 'w', encoding='ascii') as f:
+              for prop, var in mapping.items():
+                  f.write(prop + '=' + escape(os.environ[var]) + '\n')
+          PY
+      - name: Build signed APK
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           echo 'android.sdk.channel=3' >> gradle.properties
           ./gradlew :manager:assembleRelease --stacktrace
-      - name: Upload test APK
+      - name: Upload signed APK
         uses: actions/upload-artifact@v7
         with:
           archive: false
           path: manager/build/outputs/apk/release/*.apk
           if-no-files-found: error
+      - name: Remove signing material
+        if: always()
+        shell: bash
+        run: rm -f signing.properties "$RUNNER_TEMP/shizuku-release.p12"
